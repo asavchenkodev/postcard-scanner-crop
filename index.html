@@ -527,6 +527,168 @@ function whiteMargins(lum, sat, w, h, box) {
 }
 
 
+// ----- Cards with white edges: find their thin edge lines -----
+
+// Share of points along a side where a thin dark line runs at offset d (card edge seen as a line).
+function ridgeShare(blur, w, h, box, side, d, from = 0.1, to = 0.9) {
+  let hit = 0, total = 0;
+  const step = Math.max(1, side.len / 150);
+  for (let t = -side.len / 2 + side.len * from; t <= -side.len / 2 + side.len * to; t += step) {
+    const v = ridgeHere(blur, w, h, box, side, d, t);
+    if (v < 0) continue;
+    total++; hit += v;
+  }
+  return total < 10 ? 0 : hit / total;
+}
+
+// 1 if a thin dark line is at (offset d, position t along the side), 0 if not, -1 if outside the image.
+function ridgeHere(blur, w, h, box, side, d, t) {
+  const at = (dd) => {
+    const [x, y] = toImage(box, side.n[0] * (side.half + dd) + side.t[0] * t, side.n[1] * (side.half + dd) + side.t[1] * t);
+    const xi = Math.round(x), yi = Math.round(y);
+    return xi < 0 || yi < 0 || xi >= w || yi >= h ? -1 : blur[yi * w + xi];
+  };
+  const a = at(d - 4), b = at(d + 4);
+  if (a < 0 || b < 0) return -1;
+  const line = Math.min(at(d - 1), at(d), at(d + 1));
+  return line < Math.min(a, b) - 20 ? 1 : 0;      // clearly darker: weak lines are not trusted here
+}
+
+const insideBox = (b, x, y, pad = 0) => {
+  const [u, v] = toLocal(b, x, y);
+  return Math.abs(u) <= b.w / 2 + pad && Math.abs(v) <= b.h / 2 + pad;
+};
+
+// Share of a side that has content right inside it (a solid, straight card edge).
+function solidShare(blur, bg, w, h, box, side) {
+  let hit = 0, total = 0;
+  const step = Math.max(1, side.len / 150);
+  for (let t = -side.len / 2 + side.len * 0.05; t <= side.len / 2 - side.len * 0.05; t += step) {
+    let on = 0;
+    for (const d of [-2, -4]) {
+      const [x, y] = toImage(box, side.n[0] * (side.half + d) + side.t[0] * t, side.n[1] * (side.half + d) + side.t[1] * t);
+      const xi = Math.round(x), yi = Math.round(y);
+      if (xi >= 0 && yi >= 0 && xi < w && yi < h && blur[yi * w + xi] < bg - 4) on = 1;
+    }
+    total++; hit += on;
+  }
+  return total ? hit / total : 0;
+}
+
+// A side is sure when it is a solid edge, a found edge line, or the scan border.
+function sureSides(card, blur, bg, w, h) {
+  const out = {};
+  for (const side of sides(card.box)) {
+    out[side.name] = !!card.lines?.[side.name] || card.info.atBorder.includes(side.name) ||
+      solidShare(blur, bg, w, h, card.box, side) >= 0.8;
+  }
+  return out;
+}
+const isSure = (card) => Object.values(card.sure).every(Boolean);
+
+// Grow a card side by side to thin edge lines further out (cards with white content
+// near the edge). A found line also shows how long the card side is.
+function growToLines(card, blockers, blur, w, h) {
+  let box = card.box;
+  const lines = { ...(card.lines || {}) };
+  const blocked = (x, y, pad = 2) => x < 0 || y < 0 || x >= w || y >= h || blockers.some((b) => insideBox(b, x, y, pad));
+  for (let pass = 0; pass < 2; pass++) {
+    for (const name of ['top', 'right', 'bottom', 'left']) {
+      if (lines[name] || card.sure?.[name]) continue;    // keep sides that are already sure
+      const side = sides(box).find((sd) => sd.name === name);
+      const maxD = Math.round(Math.max(box.w, box.h));
+      for (let d = 2; d <= maxD; d++) {
+        const ends = [-0.4, 0, 0.4].map((k) => toImage(box, side.n[0] * (side.half + d) + side.t[0] * side.len * k,
+          side.n[1] * (side.half + d) + side.t[1] * side.len * k));
+        if (ends.some(([x, y]) => blocked(x, y))) break;
+        if (ridgeShare(blur, w, h, box, side, d) < 0.6) continue;
+        const boxBefore = box;
+        box = growSide(box, side, d);
+        lines[name] = true;
+        // Follow the line along: where it ends, the card ends too.
+        const s2 = sides(box).find((sd) => sd.name === name);
+        let borderEnds = 0;                        // line ends that run into the scan border
+        const run = (dir) => {
+          let t = (s2.len / 2) * dir, miss = 0, last = t;
+          for (; Math.abs(t) < s2.len * 1.5; t += dir) {
+            const [x, y] = toImage(box, s2.n[0] * s2.half + s2.t[0] * t, s2.n[1] * s2.half + s2.t[1] * t);
+            if (x < 1 || y < 1 || x > w - 2 || y > h - 2) { if (miss <= 4) borderEnds++; break; }
+            if (blocked(x, y, -2)) break;     // a shared edge line may touch the next card
+            const r = ridgeHere(blur, w, h, box, s2, 0, t);
+            if (r < 0) { if (miss <= 4) borderEnds++; break; }      // too close to the scan border
+            if (r === 1) { last = t; miss = 0; } else if (++miss > 4) break;
+          }
+          return Math.abs(last) - s2.len / 2;      // how far the line goes past the side end
+        };
+        const [neg, pos] = [run(-1), run(1)];
+        // A line from one scan border to the other is the scanner, not a card edge.
+        if (borderEnds === 2) { box = boxBefore; delete lines[name]; break; }
+        const perp = name === 'top' || name === 'bottom' ? ['left', 'right'] : ['top', 'bottom'];
+        for (const [extra, pname] of [[neg, perp[0]], [pos, perp[1]]]) {
+          if (extra > 3 && !lines[pname]) {
+            box = growSide(box, sides(box).find((sd) => sd.name === pname), extra);
+            lines[pname] = true;
+          }
+        }
+        break;
+      }
+    }
+  }
+  return { box, lines };
+}
+
+// Small parts (like a title text) that sit close to a card with white edges belong to it.
+function absorbPieces(card, pieces, blockers, a) {
+  let hull = card.hull;
+  let box = boxAtAngle(hull, a);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const p of pieces) {
+      if (p.used) continue;
+      const [pu0, pv0, pu1, pv1] = boundsAt([p.box], a);
+      const [cu0, cv0, cu1, cv1] = boundsAt([box], a);
+      const gap = Math.max(pu0 - cu1, cu0 - pu1, pv0 - cv1, cv0 - pv1, 0);
+      const overlapU = Math.min(pu1, cu1) - Math.max(pu0, cu0), overlapV = Math.min(pv1, cv1) - Math.max(pv0, cv0);
+      const lined = overlapU >= (pu1 - pu0) * 0.5 || overlapV >= (pv1 - pv0) * 0.5;
+      if (gap > Math.max(box.w, box.h) * 0.25 || !lined) continue;
+      const nextHull = convexHull([...hull, ...p.box.hull]);
+      const next = boxAtAngle(nextHull, a);
+      if (blockers.some((b) => corners(b).some(([x, y]) => insideBox(next, x, y, -2)) || insideBox(b, next.cx, next.cy))) continue;
+      hull = nextHull; box = next; p.used = true; changed = true;
+    }
+  }
+  return { box, hull };
+}
+
+// A thin dark strip along the scan border (scanner shadow) can stick to a card,
+// or the box can reach past the scan. Cut back to the card when clean background is between.
+function trimBorderStrip(card, blur, w, h, bg) {
+  let box = card.box;
+  for (const name of [...card.info.atBorder]) {
+    const side = sides(box).find((sd) => sd.name === name);
+    const vals = [];
+    for (let d = 0; d >= -16; d--) vals.push(lineMean(blur, w, h, box, side, d, 0.05, 0.95));
+    const isBg = (v) => v >= bg - 6;
+    let i = 0;
+    while (i < vals.length && vals[i] < 0) i++;              // outside of the scan
+    const start = i;
+    while (i < vals.length && !isBg(vals[i])) i++;          // the strip
+    if (i - start > 8) continue;
+    // Needed: a dark shadow strip (not white card margin), or the box already goes past the scan.
+    const noStrip = i === start;
+    if (noStrip ? start === 0 : Math.min(...vals.slice(start, i)) > bg - 40) continue;
+    let j = i;
+    while (j < vals.length && isBg(vals[j])) j++;           // clean gap
+    // Without a strip, only a short gap followed by solid card content: else it can be
+    // the white margin of the card itself (with a printed frame line after it).
+    if (j - i < 2 || j >= vals.length) continue;
+    if (noStrip && (j - i > 6 || vals.slice(j, j + 8).length < 8 || vals.slice(j, j + 8).some(isBg))) continue;
+    box = growSide(box, side, -j);
+    card.info.atBorder = card.info.atBorder.filter((n) => n !== name);
+  }
+  card.box = box;
+}
+
 // Common postcard shapes (long side / short side).
 const CARD_RATIOS = [1, 1.333, 1.414, 1.5, 1.556, 2.1];
 const ratioOk = (b) => { const r = Math.max(b.w, b.h) / Math.min(b.w, b.h); return CARD_RATIOS.some((x) => Math.abs(r / x - 1) < 0.05); };
@@ -579,7 +741,10 @@ function fitTypicalSize(cards, blur, w, h) {
   const L = median(good.map((c) => Math.max(c.box.w, c.box.h)));
   const S = median(good.map((c) => Math.min(c.box.w, c.box.h)));
   const a = median(good.map((c) => c.box.a));
-  const isOdd = (c) => !ratioOk(c.box) || Math.max(c.box.w, c.box.h) < L * 0.92 || Math.min(c.box.w, c.box.h) < S * 0.92;
+  // Odd: a shape no postcard has, or smaller than usual with unsure edges.
+  // A smaller card with clear edges keeps its own size (cards on one scan can differ).
+  const isOdd = (c) => !ratioOk(c.box) ||
+    (!isSure(c) && (Math.max(c.box.w, c.box.h) < L * 0.92 || Math.min(c.box.w, c.box.h) < S * 0.92));
   const fits = (bd, tol = 1.03) => {
     const bw = bd[2] - bd[0], bh = bd[3] - bd[1];
     return (bw <= L * tol && bh <= S * tol) || (bw <= S * tol && bh <= L * tol);
@@ -659,8 +824,9 @@ function detectCards(img) {
   mask = fillHoles(mask, w, h);
 
   const minArea = w * h * 0.01;
-  const parts = [];
-  for (const pix of components(mask, w, h, minArea)) {
+  const parts = [], pieces = [];
+  for (const pix of components(mask, w, h, minArea * 0.1)) {
+    if (pix.length < minArea) { pieces.push({ box: boxFromPixels(pix, w) }); continue; }
     for (const p of splitPart(pix, raw, w, h, rc * 3)) if (p.pix.length >= minArea) parts.push(p);
   }
 
@@ -675,9 +841,33 @@ function detectCards(img) {
     }
     // Skip thin things like lines and paper strips.
     if (Math.min(box.w, box.h) < Math.min(w, h) * 0.08) continue;
-    cards.push({ box: { cx: box.cx, cy: box.cy, w: box.w, h: box.h, a: box.a }, info });
+    cards.push({ box: { cx: box.cx, cy: box.cy, w: box.w, h: box.h, a: box.a }, hull: p.box.hull, info });
   }
-  const result = fitTypicalSize(cards, blur, w, h);
+  for (const c of cards) { trimBorderStrip(c, blur, w, h, bg); c.sure = sureSides(c, blur, bg, w, h); }
+
+  // Cards with white content near the edges: join close small parts (like a title),
+  // then grow to clear edge lines. Cards with clear edges stay as they are.
+  const sureCards = cards.filter(isSure);
+  const angle = sureCards.length ? median(sureCards.map((c) => c.box.a)) : null;
+  for (const c of cards) {
+    if (isSure(c)) continue;
+    const others = cards.filter((o) => o !== c).map((o) => o.box);
+    const joined = absorbPieces(c, pieces, others, angle ?? c.box.a);
+    // Keep the found box when nothing was joined and its angle looks right.
+    if (angle === null || (joined.hull === c.hull && Math.abs(c.box.a - angle) < Math.PI / 180)) joined.box = c.box;
+    const grown = growToLines({ ...c, box: joined.box }, others, blur, w, h);
+    // A small piece stays a piece (it can be joined with others later), even when an edge line was found.
+    const big = !sureCards.length || grown.box.w * grown.box.h >= 0.6 * Math.max(...sureCards.map((o) => o.box.w * o.box.h));
+    if (!big || (joined.hull === c.hull && !Object.keys(grown.lines).length)) { c.box = joined.box; c.sure = sureSides(c, blur, bg, w, h); continue; }
+    c.box = grown.box; c.lines = grown.lines; c.info.faint = []; c.info.grown = true;
+    c.info.atBorder = sides(c.box).filter((sd) => lineMean(blur, w, h, c.box, sd, 2) < 0).map((sd) => sd.name);
+    c.sure = sureSides(c, blur, bg, w, h);
+  }
+
+  const result = fitTypicalSize(cards, blur, w, h).map((c) => ({
+    box: { cx: c.box.cx, cy: c.box.cy, w: c.box.w, h: c.box.h, a: c.box.a },
+    info: { ...c.info, sure: !c.info.fitted && !!c.sure && isSure(c) },
+  }));
   // Top-to-bottom, then left-to-right reading order.
   result.sort((p, q) => (Math.abs(p.box.cy - q.box.cy) > Math.min(p.box.h, q.box.h) / 2 ? p.box.cy - q.box.cy : p.box.cx - q.box.cx));
   return { cards: result, bg, lum, sat };
@@ -818,7 +1008,7 @@ function cardWarnings(card, stats) {
   if (d.faint?.length) warn.push(`Weak edge (${d.faint.join(', ')})`);
   if (d.split) warn.push('Was touching another card');
   if (d.fitted) warn.push('Edges not clear: size taken from other cards');
-  if (d.fitted) return warn;
+  if (d.fitted || d.sure) return warn;      // clear edges: its own size and shape are fine
   if (!RATIOS_OK.some((r) => Math.abs(ratio / r - 1) < 0.05)) warn.push(`Unusual shape (${ratio.toFixed(2)} : 1)`);
   if (stats.n >= 2) {
     const diff = Math.max(Math.abs(long / stats.long - 1), Math.abs(short / stats.short - 1));
