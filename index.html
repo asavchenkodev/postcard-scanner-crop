@@ -4,11 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Postcard Scanner Crop Tool – crop scanned postcards for Postcrossing</title>
-<meta name="description" content="Free online tool to crop scanned postcards. Put several postcards on the scanner, upload the scan, and get each postcard as a separate, straight, clean PNG. Great for Postcrossing. Works in your browser, files are never uploaded.">
-<meta name="keywords" content="postcard scanner, crop postcards, postcard crop tool, split scanned postcards, auto crop scan, deskew scan, Postcrossing, postcard scan, multiple photos scan splitter, PNG export">
+<meta name="description" content="Free online tool for Postcrossing and postcard collectors. Crop a scan of several postcards into separate, straight PNGs. Files stay in your browser.">
+<link rel="canonical" href="https://asavchenkodev.github.io/postcard-scanner-crop/">
 <meta name="robots" content="index, follow">
 <meta name="theme-color" content="#2563eb">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://asavchenkodev.github.io/postcard-scanner-crop/">
+<meta property="og:site_name" content="Aleksandr Savchenko">
 <meta property="og:title" content="Postcard Scanner Crop Tool">
 <meta property="og:description" content="Scan many postcards at once and get each card as a straight, cropped PNG. Free, private, runs in your browser. Made for Postcrossing.">
 <meta name="twitter:card" content="summary">
@@ -20,12 +22,14 @@
   "@context": "https://schema.org",
   "@type": "WebApplication",
   "name": "Postcard Scanner Crop Tool",
+  "url": "https://asavchenkodev.github.io/postcard-scanner-crop/",
   "description": "Finds each postcard on a scanner image, straightens and crops it, and exports every card as PNG. For Postcrossing and postcard collectors. Runs fully in the browser.",
   "applicationCategory": "MultimediaApplication",
   "operatingSystem": "Any (web browser)",
-  "offers": { "@type": "Offer", "price": "0" }
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" }
 }
 </script>
+<script async src="https://gc.zgo.at/count.js" data-goatcounter="https://asv.goatcounter.com/count"></script>
 <style>
   :root {
     --bg: #f6f6f4; --panel: #fff; --line: #e2e2de; --text: #222; --muted: #777;
@@ -130,6 +134,7 @@
   .card .tools { display: flex; gap: 6px; margin-top: auto; }
   .card .tools .sp { flex: 1; }
   footer { color: var(--muted); font-size: 12px; margin-top: 24px; }
+  footer a { color: inherit; }
 </style>
 </head>
 <body>
@@ -165,7 +170,8 @@
   <div id="scans"></div>
 
   <footer>Tips: click a card to select it. Drag the box to move it, drag edges or corners to resize, drag the round handle to tilt.
-    If a card was not found, use "Add card". Pinch or Ctrl + scroll on the scan to zoom, drag empty space to move around.</footer>
+    If a card was not found, use "Add card". Pinch or Ctrl + scroll on the scan to zoom, drag empty space to move around.
+    <br><a href="https://asavchenkodev.github.io/">More by Aleksandr Savchenko</a></footer>
 </main>
 <script>
 // DETECT START
