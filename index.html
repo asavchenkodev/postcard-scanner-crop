@@ -709,6 +709,42 @@ function boundsAt(boxes, a, w = Infinity, h = Infinity) {
 
 const corners = (b) => [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([su, sv]) => toImage(b, su * b.w / 2, sv * b.h / 2));
 
+// Image turned by angle a, with running sums along rows and columns.
+// Gives the mean of any straight line in one step, so many box places can be tried fast.
+function turnedLines(blur, w, h, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  const [u0, v0, u1, v1] = boundsAt([{ cx: w / 2, cy: h / 2, w, h, a: 0 }], a);
+  const W = Math.ceil(u1 - u0) + 1, H = Math.ceil(v1 - v0) + 1;
+  const make = () => new Uint32Array((W + 1) * (H + 1));
+  const row = { sum: make(), cnt: make() }, col = { sum: make(), cnt: make() };
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+    const u = u0 + i, v = v0 + j;
+    const x = Math.round(u * c - v * s), y = Math.round(u * s + v * c);
+    const inside = x >= 0 && y >= 0 && x < w && y < h;
+    const val = inside ? blur[y * w + x] : 0, one = inside ? 1 : 0;
+    const at = j * (W + 1) + i;
+    row.sum[at + 1] = row.sum[at] + val; row.cnt[at + 1] = row.cnt[at] + one;
+    col.sum[at + W + 1] = col.sum[at] + val; col.cnt[at + W + 1] = col.cnt[at] + one;
+  }
+  // Mean along a line from "from" to "to". Returns -1 if the line is mostly outside of the image.
+  const mean = (sums, line, lines, from, to, len, start, step) => {
+    if (line < 0 || line >= lines) return -1;
+    const p = start + Math.min(Math.max(from, 0), len) * step, q = start + Math.min(Math.max(to + 1, 0), len) * step;
+    const cnt = sums.cnt[q] - sums.cnt[p];
+    return cnt < (to - from + 1) * 0.6 ? -1 : (sums.sum[q] - sums.sum[p]) / cnt;
+  };
+  return {
+    rowMean(v, from, to) {
+      const j = Math.round(v - v0);
+      return mean(row, j, H, Math.round(from - u0), Math.round(to - u0), W, j * (W + 1), 1);
+    },
+    colMean(u, from, to) {
+      const i = Math.round(u - u0);
+      return mean(col, i, W, Math.round(from - v0), Math.round(to - v0), H, i, W + 1);
+    },
+  };
+}
+
 // How well the box sides sit on visible card edges.
 // Sides that touch another card (in "near", turned-frame bounds) give no clue: that edge belongs to the other card.
 function edgeScore(blur, w, h, box, near = []) {
@@ -727,6 +763,27 @@ function edgeScore(blur, w, h, box, near = []) {
   }
   return score;
 }
+
+// Fast, less exact edgeScore. "b" and "near" are turned-frame bounds [u0, v0, u1, v1].
+function quickScore(lines, b, near) {
+  const [u0, v0, u1, v1] = b;
+  const um = (u0 + u1) / 2, vm = (v0 + v1) / 2, du = (u1 - u0) * 0.35, dv = (v1 - v0) * 0.35;
+  const isNear = (u, v) => near.some((o) => u >= o[0] - 8 && u <= o[2] + 8 && v >= o[1] - 8 && v <= o[3] + 8);
+  const side = (at, mean, from, to) => {
+    const a = mean(at - 3, from, to), z = mean(at + 3, from, to);
+    if (a < 0 || z < 0) return 0;
+    const line = Math.min(mean(at - 1, from, to), mean(at, from, to), mean(at + 1, from, to));
+    return Math.max(0, Math.min(a, z) - line);
+  };
+  let score = 0;
+  if (!isNear(um, v0 - 8)) score += side(v0, lines.rowMean, um - du, um + du);
+  if (!isNear(um, v1 + 8)) score += side(v1, lines.rowMean, um - du, um + du);
+  if (!isNear(u0 - 8, vm)) score += side(u0, lines.colMean, vm - dv, vm + dv);
+  if (!isNear(u1 + 8, vm)) score += side(u1, lines.colMean, vm - dv, vm + dv);
+  return score;
+}
+
+const TOP_PLACES = 2000;           // how many places get the exact check
 
 // Some cards have white content near the edges, or are split into parts.
 // When the other cards on the scan agree on one size, use that size for the
@@ -767,6 +824,7 @@ function fitTypicalSize(cards, blur, w, h) {
 
   const keep = cards.filter((c) => !isOdd(c));
   const placed = [];
+  const lines = groups.length ? turnedLines(blur, w, h, a) : null;
   for (const g of groups) {
     const bd = boundsAt(g.map((x) => x.box), a, w, h);   // content outside the scan does not count
     if (!fits(bd)) { placed.push(...g); continue; }       // bigger than a card: leave as is
@@ -777,7 +835,9 @@ function fitTypicalSize(cards, blur, w, h) {
     const W0 = portrait ? S : L, H0 = portrait ? L : S;
     const um = (bd[0] + bd[2]) / 2, vm = (bd[1] + bd[3]) / 2;
     const others = [...keep, ...placed].map((c) => boundsAt([c.box], a));
-    let best = null;
+    // Check all places with the quick score, then only the best ones with the exact score.
+    let top = [], limit = -Infinity;
+    const keepBest = () => { top.sort((p, q) => q.quick - p.quick); top.length = Math.min(top.length, TOP_PLACES); };
     // Cards of one series can still differ a bit, so also try slightly smaller sizes.
     for (const kw of [1, 0.98, 0.96, 0.94]) for (const kh of [1, 0.98, 0.96]) {
       const W = W0 * kw, H = H0 * kh;
@@ -795,9 +855,18 @@ function fitTypicalSize(cards, blur, w, h) {
           Math.max(0, Math.min(cb[3], o[3]) - Math.max(cb[1], o[1])) > 0);
         if (overlap) continue;
         // Visible edges win; without them: full size, content in the middle.
-        const score = edgeScore(blur, w, h, box, others) - 0.02 * Math.hypot(u - um, v - vm) - 150 * (2 - kw - kh);
-        if (!best || score > best.score) best = { box, score };
+        const extra = -0.02 * Math.hypot(u - um, v - vm) - 150 * (2 - kw - kh);
+        const quick = quickScore(lines, cb, others) + extra;
+        if (quick <= limit) continue;
+        top.push({ box, extra, quick });
+        if (top.length >= TOP_PLACES * 4) { keepBest(); limit = top[top.length - 1].quick; }
       }
+    }
+    keepBest();
+    let best = null;
+    for (const { box, extra } of top) {
+      const score = edgeScore(blur, w, h, box, others) + extra;
+      if (!best || score > best.score) best = { box, score };
     }
     if (!best) { placed.push(...g); continue; }
     placed.push({ box: best.box, info: { split: false, faint: [], atBorder: [], fitted: true } });
@@ -895,10 +964,16 @@ const scans = [];
 let selected = null;               // { scan, card }
 let nextId = 1;
 
+let exporting = false;             // ZIP export is running
+let dirty = false;                 // there are changes that are not in a ZIP yet
+
+// Number from an input field, kept inside its min and max.
+const fieldValue = (el) => Math.min(+el.max, Math.max(+el.min, +el.value || 0));
+
 const settings = () => ({
-  inset: Math.max(0, +$('#inset').value || 0) / 100,
+  inset: fieldValue($('#inset')) / 100,
   trimWhite: $('#trimWhite').checked,
-  border: Math.max(0, Math.round(+$('#border').value || 0)),
+  border: Math.round(fieldValue($('#border'))),
   color: $('#borderColor').value,
 });
 
@@ -915,23 +990,39 @@ const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeou
 const drop = $('#drop'), fileInput = $('#file');
 drop.onclick = () => fileInput.click();
 fileInput.onchange = () => { addFiles(fileInput.files); fileInput.value = ''; };
-drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
-drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); };
+// Files can be dropped anywhere on the page.
+const hasFiles = (e) => e.dataTransfer?.types.includes('Files');
+document.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); drop.classList.add('over'); } });
+document.addEventListener('dragleave', (e) => { if (!e.relatedTarget) drop.classList.remove('over'); });
+document.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files);
+});
+// Ask before closing the page when there is unsaved work.
+window.addEventListener('beforeunload', (e) => { if (dirty && scans.length) e.preventDefault(); });
 $('#demo').onclick = async (e) => {
   e.stopPropagation();
   const blob = await (await fetch(DEMO_IMAGE)).blob();
   addFiles([new File([blob], 'example-4-cards.jpg', { type: 'image/jpeg' })]);
 };
 
+// Scan names must differ (also in upper/lower case), so exported files never overwrite each other.
+function uniqueName(name) {
+  const used = new Set(scans.map((s) => s.name.toLowerCase()));
+  let out = name;
+  for (let n = 2; used.has(out.toLowerCase()); n++) out = `${name}-${n}`;
+  return out;
+}
+
 async function addFiles(list) {
-  const files = [...list].filter((f) => f.type.startsWith('image/'));
+  const files = [...list];
   const failed = [];
   for (let i = 0; i < files.length; i++) {
     progress(i, files.length, `Processing ${i + 1} of ${files.length}: ${files[i].name}`);
     await nextFrame();
     try {
       const scan = await loadScan(files[i]);
+      scan.name = uniqueName(scan.name);
       scans.push(scan);
       renderScan(scan);
     } catch (err) {
@@ -940,7 +1031,7 @@ async function addFiles(list) {
     }
   }
   progress(0, 0);
-  setStatus(failed.length ? `Could not read: ${failed.join(', ')}` : '');
+  setStatus(failed.length ? `Could not read: ${failed.join(', ')}. Please use PNG, JPG or WebP images.` : '');
   drop.classList.toggle('small', scans.length > 0);
   $('#bar').style.display = scans.length ? 'flex' : 'none';
   updateAll();
@@ -1029,8 +1120,7 @@ function sizeStats(scan) {
 
 // ----- Rendering a crop -----
 // Returns a canvas with the card cut out, straightened, rotated and with border.
-function renderCard(scan, card, maxSize = Infinity) {
-  const set = settings();
+function renderCard(scan, card, maxSize = Infinity, set = settings()) {
   const { box } = card;
   const ins = set.inset * Math.min(box.w, box.h);
   let x0 = -box.w / 2 + ins, x1 = box.w / 2 - ins, y0 = -box.h / 2 + ins, y1 = box.h / 2 - ins;
@@ -1097,7 +1187,7 @@ function renderScan(scan) {
     if (act === 'add') { scan.adding = !scan.adding; updateScan(scan); }
     if (act === 'rotall') { scan.cards.forEach((c) => (c.rot = (c.rot + 2) % 4)); updateScan(scan, true); }
     if (act === 'redo') { detectScan(scan); selected = null; updateAll(); }
-    if (act === 'remove') { scans.splice(scans.indexOf(scan), 1); el.remove(); selected = null; updateAll(); }
+    if (act === 'remove') removeScan(scan);
   });
   $('.zoom', el).addEventListener('click', (e) => {
     const z = e.target.closest('button')?.dataset.z;
@@ -1108,6 +1198,14 @@ function renderScan(scan) {
   });
   setupCanvas(scan, $('canvas', el));
   new ResizeObserver(() => drawScan(scan)).observe($('.view', el));
+}
+
+function removeScan(scan) {
+  scans.splice(scans.indexOf(scan), 1);
+  scan.el.remove();
+  if (selected?.scan === scan) selected = null;
+  if (!exporting) scan.bitmap.close();      // free the memory now (a running export still needs the image)
+  updateAll();
 }
 
 function select(scan, card) {
@@ -1125,7 +1223,7 @@ function updateAll() {
     for (const c of s.cards) if (!c.off) { total++; if (cardWarnings(c, stats).length) check++; }
   }
   $('#summary').textContent = `${total} card${total === 1 ? '' : 's'}` + (check ? `, ${check} to check` : '');
-  $('#zip').disabled = !total;
+  $('#zip').disabled = exporting || !total;
 }
 
 function updateScan(scan, redrawTiles = false) {
@@ -1137,7 +1235,7 @@ function updateScan(scan, redrawTiles = false) {
   $('.hint', el).textContent = scan.adding ? 'Click and drag on the scan to draw the new card. Esc to cancel.' : `${scan.cards.filter((c) => !c.off).length} card(s). Scan size ${scan.W} × ${scan.H} px.` +
     (scan.view.z > 1 ? ` Zoom ${Math.round(scan.view.z * 100)}%.` : ' Pinch or Ctrl + scroll to zoom.');
   drawScan(scan);
-  if (redrawTiles) renderTiles(scan);
+  if (redrawTiles) { dirty = true; renderTiles(scan); }
   else for (const c of scan.cards) $(`[data-id="${c.id}"]`, el)?.classList.toggle('sel', selected?.card === c);
 }
 
@@ -1314,7 +1412,7 @@ function setupCanvas(scan, cv) {
       const card = newCard(scan, { cx: x, cy: y, w: 1, h: 1, a: 0 });
       card.edited = true;
       scan.cards.push(card);
-      drag = { card, part: 'br', start: [x, y], box: { ...card.box }, moved: true };
+      drag = { card, part: 'new', start: [x, y], box: { ...card.box }, moved: true };
       scan.adding = false;
       select(scan, card);
     } else {
@@ -1369,6 +1467,10 @@ function setupCanvas(scan, cv) {
       let a = b0.a + ang(x, y) - ang(...drag.start);
       a = Math.round(a * 1800 / Math.PI) * Math.PI / 1800;              // 0.1° steps
       next = { ...b0, a };
+    } else if (drag.part === 'new') {
+      // A new box goes from the start point to the pointer, in any direction.
+      const [sx, sy] = drag.start;
+      next = { cx: (sx + x) / 2, cy: (sy + y) / 2, w: Math.max(1, Math.abs(x - sx)), h: Math.max(1, Math.abs(y - sy)), a: 0 };
     } else {
       // Work in the old box frame: move only the grabbed edges.
       const [u, v] = toLocal(b0, x, y);
@@ -1442,9 +1544,12 @@ for (const id of ['inset', 'trimWhite', 'border', 'borderColor']) $('#' + id).ad
   settingsTimer = setTimeout(updateAll, 150);
 });
 
+// Show the value that is really used when the typed one is out of range.
+for (const id of ['inset', 'border']) $('#' + id).addEventListener('change', (e) => (e.target.value = fieldValue(e.target)));
+
 // ----- Export -----
 const fileName = (scan, card) => `${scan.name}_${String(scan.cards.filter((c) => !c.off).indexOf(card) + 1).padStart(2, '0')}.png`;
-const toPng = (cv) => new Promise((ok) => cv.toBlob(ok, 'image/png'));
+const toPng = (cv) => new Promise((ok, fail) => cv.toBlob((blob) => (blob ? ok(blob) : fail(new Error('the image is too big'))), 'image/png'));
 
 function download(blob, name) {
   const a = document.createElement('a');
@@ -1455,30 +1560,40 @@ function download(blob, name) {
 }
 
 async function saveOne(scan, card) {
-  download(await toPng(renderCard(scan, card)), fileName(scan, card));
+  try {
+    const name = fileName(scan, card);
+    download(await toPng(renderCard(scan, card)), name);
+  } catch (err) {
+    console.error(err);
+    setStatus('Export failed: ' + err.message);
+  }
 }
 
 $('#zip').onclick = async () => {
-  const btn = $('#zip');
-  btn.disabled = true;
+  // Take a copy of everything first: changes made during the export do not affect it.
+  const set = settings();
+  const jobs = scans.flatMap((scan) => scan.cards.filter((c) => !c.off)
+    .map((card) => ({ scan, card: { ...card }, name: fileName(scan, card) })));
   const files = [];
-  const all = scans.flatMap((s) => s.cards.filter((c) => !c.off).map((c) => [s, c]));
+  exporting = true; dirty = false;
+  $('#zip').disabled = true;
   try {
-    for (let i = 0; i < all.length; i++) {
-      progress(i, all.length, `Making PNG ${i + 1} of ${all.length}`);
+    for (const [i, { scan, card, name }] of jobs.entries()) {
+      progress(i, jobs.length, `Making PNG ${i + 1} of ${jobs.length}`);
       await nextFrame();
-      const [s, c] = all[i];
-      const blob = await toPng(renderCard(s, c));
-      files.push({ name: fileName(s, c), data: new Uint8Array(await blob.arrayBuffer()) });
+      const blob = await toPng(renderCard(scan, card, Infinity, set));
+      files.push({ name, data: new Uint8Array(await blob.arrayBuffer()) });
     }
     download(makeZip(files), 'postcards.zip');
     setStatus(`Done: ${files.length} PNG files in postcards.zip`);
   } catch (err) {
     console.error(err);
+    dirty = true;
     setStatus('Export failed: ' + err.message);
   }
   progress(0, 0);
-  btn.disabled = false;
+  exporting = false;
+  $('#zip').disabled = !scans.some((s) => s.cards.some((c) => !c.off));
 };
 
 // Simple ZIP writer (files are stored, PNG is already compressed).
