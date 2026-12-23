@@ -836,15 +836,25 @@ function fitTypicalSize(cards, blur, w, h) {
     const um = (bd[0] + bd[2]) / 2, vm = (bd[1] + bd[3]) / 2;
     const others = [...keep, ...placed].map((c) => boundsAt([c.box], a));
     // Check all places with the quick score, then only the best ones with the exact score.
+    // Sides found as an edge line stay where they are; then the card may be cut by the scan border.
+    const pin = (g.length === 1 && g[0].lines) || {};
+    const pinned = Object.keys(pin).length > 0;
+    const place = (lo, hi, size, pinLo, pinHi) => {
+      if (pinLo || pinHi) { const m = pinLo && pinHi ? (lo + hi) / 2 : pinLo ? lo + size / 2 : hi - size / 2; return [m, m]; }
+      // The card must hold the content. When the content is a bit bigger than the card, only the middle place is left.
+      const mid = (lo + hi) / 2;
+      return [Math.min(mid, hi - size / 2 - 2), Math.max(mid, lo + size / 2 + 2)];
+    };
+    const shrink = pinned ? [1, 0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.92, 0.9, 0.88, 0.86] : null;
     let top = [], limit = -Infinity;
     const keepBest = () => { top.sort((p, q) => q.quick - p.quick); top.length = Math.min(top.length, TOP_PLACES); };
     // Cards of one series can still differ a bit, so also try slightly smaller sizes.
-    for (const kw of [1, 0.98, 0.96, 0.94]) for (const kh of [1, 0.98, 0.96]) {
-      const W = W0 * kw, H = H0 * kh;
-      // Possible centers (turned frame): the card must hold the content.
-      // When the content is a bit bigger than the card, only the middle place is left.
-      const uMin = Math.min(um, bd[2] - W / 2 - 2), uMax = Math.max(um, bd[0] + W / 2 + 2);
-      const vMin = Math.min(vm, bd[3] - H / 2 - 2), vMax = Math.max(vm, bd[1] + H / 2 + 2);
+    for (const kw of shrink || [1, 0.98, 0.96, 0.94]) for (const kh of shrink || [1, 0.98, 0.96]) {
+      const W = pin.left && pin.right ? bw : W0 * kw, H = pin.top && pin.bottom ? bh : H0 * kh;
+      if (pinned && (W < bw - 4 || H < bh - 4)) continue;
+      // Possible centers (turned frame).
+      const [uMin, uMax] = place(bd[0], bd[2], W, pin.left, pin.right);
+      const [vMin, vMax] = place(bd[1], bd[3], H, pin.top, pin.bottom);
       for (let u = uMin; u <= uMax + 0.01; u += 2) for (let v = vMin; v <= vMax + 0.01; v += 2) {
         const box = { cx: u * Math.cos(a) - v * Math.sin(a), cy: u * Math.sin(a) + v * Math.cos(a), w: W, h: H, a };
         // Stay inside the scan (as far as possible) and do not cover other cards.
@@ -874,6 +884,32 @@ function fitTypicalSize(cards, blur, w, h) {
   return [...keep, ...placed];
 }
 
+// Joining card content can also join neighbor cards when the gap between them is small.
+// When a part holds two or more solid cards, take them out one by one.
+function separateSolid(pix, solids, w, h, r) {
+  const inPart = new Uint8Array(w * h);
+  for (const i of pix) inPart[i] = 1;
+  const own = solids.filter((s) => inPart[s[0]]);
+  if (own.length < 2) return [{ pix }];
+  for (const s of own) for (const i of s) inPart[i] = 0;
+  // The rest: drop the thin strips between the cards, keep other content.
+  const rest = morph(morph(inPart, w, h, r, false, false), w, h, r, true);
+  return [...own.map((s) => ({ pix: s, solid: true })), ...components(rest, w, h, 1).map((p) => ({ pix: p }))];
+}
+
+// Move the sides of a solid card inwards over small bumps (like a piece of a line stuck to the card).
+function trimBumps(pix, w, h, box) {
+  const mask = new Uint8Array(w * h);
+  for (const i of pix) mask[i] = 1;
+  for (const { name } of sides(box)) {
+    const side = sides(box).find((sd) => sd.name === name);
+    let d = 0;
+    while (d < 12 && lineMean(mask, w, h, box, side, -d, 0.05, 0.95) < 0.5) d++;
+    if (d < 12) box = growSide(box, side, -d);
+  }
+  return box;
+}
+
 // Main entry. img = {data,width,height} (small working copy).
 function detectCards(img) {
   const { width: w, height: h } = img;
@@ -889,12 +925,16 @@ function detectCards(img) {
   // Remove dust and thin lines. Lines along the scan border (scanner lid shadow) go too,
   // because here the outside of the image counts as empty.
   let mask = morph(morph(raw, w, h, ro, false, false), w, h, ro, true);
+  // Cards that are already solid before content is joined.
+  const solids = components(fillHoles(mask, w, h), w, h, w * h * 0.05).filter((pix) => boxFromPixels(pix, w).fill > 0.93);
   mask = morph(morph(mask, w, h, rc, true), w, h, rc, false);      // join card content
   mask = fillHoles(mask, w, h);
 
   const minArea = w * h * 0.01;
   const parts = [], pieces = [];
-  for (const pix of components(mask, w, h, minArea * 0.1)) {
+  const found = components(mask, w, h, minArea * 0.1).flatMap((pix) => separateSolid(pix, solids, w, h, rc));
+  for (const { pix, solid } of found) {
+    if (solid) { parts.push({ pix, solid, box: boxFromPixels(pix, w) }); continue; }
     if (pix.length < minArea) { pieces.push({ box: boxFromPixels(pix, w) }); continue; }
     for (const p of splitPart(pix, raw, w, h, rc * 3)) if (p.pix.length >= minArea) parts.push(p);
   }
@@ -902,11 +942,13 @@ function detectCards(img) {
   const cards = [];
   for (const p of parts) {
     let box = refineAngle(blur, w, h, p.box, p.box.hull);
+    if (p.solid) box = trimBumps(p.pix, w, h, box);
     const info = { split: !!p.split, fill: box.fill, faint: [], atBorder: [] };
     for (const side of sides(box)) {
       const r = refineSide(blur, w, h, box, side, bg);
       if (r.atBorder) info.atBorder.push(side.name);
-      if (r.grow > 0) { box = growSide(box, side, r.grow); if (r.faint) info.faint.push(side.name); }
+      // A solid card is already complete: a line next to it belongs to another card.
+      if (r.grow > 0 && !p.solid) { box = growSide(box, side, r.grow); if (r.faint) info.faint.push(side.name); }
     }
     // Skip thin things like lines and paper strips.
     if (Math.min(box.w, box.h) < Math.min(w, h) * 0.08) continue;
